@@ -1,0 +1,279 @@
+package inference
+
+import (
+	"context"
+	"sync"
+
+	"github.com/Rojsn/klepec/proto/klepec"
+	"github.com/liminalpurple/llama-go"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+)
+
+// Inferenčni strežnik
+type inferenceServer struct {
+
+	// Da lahko implementiram chatService metode
+	klepec.UnimplementedChatServiceServer
+
+	// context in model (weights)
+	model *LlamaModel
+
+	// Ključavnica za pisanje uporabnikov
+	mu      sync.Mutex
+	muReset sync.Mutex
+
+	// uporabniki, ki so trenutno povezani (njihovi stream-i)
+	upor map[int64]klepec.ChatService_ConnectServer
+
+	// Različica resetiranja za vsakega uporabnika
+	resetLookBack map[int64]int64
+
+	// gRPC povezava za storage server
+	storageGrpc klepec.StorageClient
+}
+
+// Naredi nov inferenčni strežnik
+func NewinferenceServer(model *LlamaModel, storageGrpc klepec.StorageClient) *inferenceServer {
+	return &inferenceServer{
+		model:         model,
+		upor:          make(map[int64]klepec.ChatService_ConnectServer),
+		resetLookBack: make(map[int64]int64),
+		storageGrpc:   storageGrpc,
+	}
+}
+
+// Vzpostavitev Povezave med inferenčnim strežnikom in odjemalcem
+// Je gRPC klic : tok strežnika (dobi kot vhod, da lahko vanj pošilja)
+func (server *inferenceServer) Connect(
+	req *klepec.ConnectRequest,
+	stream grpc.ServerStreamingServer[klepec.ConversationEvent]) error {
+
+	// Pridobim user_id (odjemalec, ki se hoče povezat)
+	user_id := req.GetUserId()
+
+	// Uporabim ključavnico, saj lahko več odjemalcov dostopa hkrati
+	server.mu.Lock()
+	// Shranim povezavo uporabnika (stream)
+	server.upor[user_id] = stream
+	server.mu.Unlock()
+
+	// Pošljem prazno sporočilo nazaj po stream-u (Connected)
+	err := stream.Send(&klepec.ConversationEvent{
+		Event: &klepec.ConversationEvent_Connected{
+			Connected: &emptypb.Empty{},
+		},
+	})
+
+	if err != nil {
+		server.mu.Lock()
+		// Odstranimo povezavo uporabnika (stream)
+		delete(server.upor, user_id)
+		server.mu.Unlock()
+		return err
+	}
+
+	// Dokler odjemalec ne prekine povezave
+	<-stream.Context().Done()
+
+	server.mu.Lock()
+	// Odstranimo povezavo uporabnika (stream)
+	delete(server.upor, user_id)
+	server.mu.Unlock()
+
+	return nil
+}
+
+// ________________________________________________________________________
+
+// Vrne vse turn-e za danega uporabnika (kontekst - za življensko dobo zahtevka)
+func (server *inferenceServer) GetHistory(
+	ctx context.Context,
+	req *klepec.GetHistoryRequest) (*klepec.GetHistoryResponse, error) {
+
+	// Pridobim user_id (odjemalec, ki se hoče povezat)
+	user_id := req.GetUserId()
+
+	// Pridobim zgodovino iz Storage (s pointer-jem)
+	history, err := server.storageGrpc.GetHistory(ctx, &klepec.GetHistoryRequest{
+		UserId: user_id,
+	})
+
+	if err != nil {
+		return nil, err
+	}
+
+	// vrnem zgodovino
+	return history, nil
+}
+
+// ___________________________________________________________________________
+
+func convertTurns2LlamaChat(turns []*klepec.Turn, msg string) []llama.ChatMessage {
+
+	// Uvodno sporočilo sistemu (kaj naj delo oz kako se naj obnaša)
+	history := []llama.ChatMessage{
+		{Role: "system",
+			Content: "Si Klepec, prijazen AI pomočnik. Vedno odgovarjaj izključno v slovenščini, tudi če uporabnik piše brez slovenskih šumnikov. Uporabljaj naravno in slovnično pravilno slovenščino. Ne preklapljaj v hrvaščino, češčino ali druge jezike. Odgovarjaj jasno in jedrnato.",
+		},
+	}
+
+	// Don't need index
+	for _, turn := range turns {
+
+		// Dodajanje v history, vsa že vprašana vprašanja in odgovore
+		history = append(history,
+			llama.ChatMessage{
+				Role:    "user",
+				Content: turn.GetUserText(),
+			},
+			llama.ChatMessage{
+				Role:    "assistant",
+				Content: turn.GetAssistantText(),
+			})
+	}
+
+	// Dodam še trenutno vprašanje
+	history = append(history, llama.ChatMessage{
+		Role:    "user",
+		Content: msg,
+	})
+
+	return history
+}
+
+// Pošlje sporočilo modelu in dobi odgovor (kontekst - za življensko dobo zahtevka)
+func (server *inferenceServer) SendMessage(
+	ctx context.Context,
+	req *klepec.SendMessageRequest) (*klepec.SendMessageResponse, error) {
+
+	// Pridobim specifikacije iz SendMessageRequest (odjemalec, ki se hoče povezat)
+	user_id := req.GetUserId()
+	text := req.GetText()
+	req_id := req.GetRequestId()
+
+	// Dobim trenutno različico resetiranj (kooliko jih je do zdaj blo)
+	server.muReset.Lock()
+	version1 := server.resetLookBack[user_id]
+	server.muReset.Unlock()
+
+	// Zgodovina pogovor za uporabnika x
+	history, err := server.storageGrpc.GetHistory(ctx, &klepec.GetHistoryRequest{
+		UserId: user_id,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Iz krogov (Turns) naredim llama primeren vhod
+	llama_history := convertTurns2LlamaChat(history.GetTurns(), text)
+
+	// Pošljem vprašanje modelu (generira odgovor)
+	odg, stTokensPrompt, stTokenAnswer, err := server.model.Chat(ctx, user_id, llama_history)
+	if err != nil {
+		return nil, err
+	}
+
+	// Dobim trenutno različico resetiranj (koliko jih je do zdaj blo)
+	// Za situacijo, kjer se pokliče 1 sendMessage in takoj za tem resetConversation
+	server.muReset.Lock()
+	version2 := server.resetLookBack[user_id]
+
+	// Če sta verziji enaki -> potem shranimo trenutni pogovor
+	if version1 == version2 {
+
+		// Shranim nov turn v Storage
+		savedTurn, err := server.storageGrpc.AppendTurn(ctx,
+			&klepec.AppendTurnRequest{
+				UserId:        user_id,
+				RequestId:     req_id,
+				UserText:      text,
+				AssistantText: odg,
+				PromptTokens:  stTokensPrompt,
+				AnswerTokens:  stTokenAnswer,
+			},
+		)
+		server.muReset.Unlock()
+		if err != nil {
+			return nil, err
+		}
+
+		// Obvestim o dogodku -> Turn
+		// Če je še povezan na inferenčni server, mu pošljem sporočilo v obliki Turn
+		// Obvestilo o dogodku
+		server.mu.Lock()
+		stream, ok := server.upor[user_id]
+		server.mu.Unlock()
+
+		if ok {
+			// Pošljem prazno sporočilo nazaj po stream-u (turn appended)
+			err := stream.Send(&klepec.ConversationEvent{
+				Event: &klepec.ConversationEvent_TurnAppended{
+					TurnAppended: savedTurn.GetTurn(),
+				},
+			})
+
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		// Pošljemo nazaj odjemalcu
+		return &klepec.SendMessageResponse{
+			Turn:  savedTurn.GetTurn(),
+			Usage: savedTurn.GetUsage(),
+		}, nil
+	}
+
+	server.muReset.Unlock()
+	// Če nista verziji enaki -> potem ne shranimo trenutni pogovor
+	// Vrnem custom error
+	return nil, status.Error(codes.Aborted, "conversation was reset")
+}
+
+// ____________________________________________________________________
+
+// Odstrani ves pogovor danega uporabnika
+func (server *inferenceServer) ResetConversation(
+	ctx context.Context,
+	req *klepec.ResetConversationRequest) (*emptypb.Empty, error) {
+
+	// Pridobim user_id
+	user_id := req.GetUserId()
+
+	server.muReset.Lock()
+
+	// Izbrisat pogovor v shrambi (torej resetConversation)
+	_, err := server.storageGrpc.ResetConversation(ctx, req)
+	if err != nil {
+		server.muReset.Unlock()
+		return nil, err
+	}
+
+	// Povečamo št resetiranj
+	server.resetLookBack[user_id]++
+	server.muReset.Unlock()
+
+	// Če je še povezan na inferenčni server, mu pošljem sporočilo v obliki Reset
+	server.mu.Lock()
+	stream, ok := server.upor[user_id]
+	server.mu.Unlock()
+
+	// Je povezan trenutno
+	if ok {
+		// Pošljem prazno sporočilo nazaj po stream-u (Reset)
+		err := stream.Send(&klepec.ConversationEvent{
+			Event: &klepec.ConversationEvent_Reset_{
+				Reset_: &emptypb.Empty{},
+			},
+		})
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return &emptypb.Empty{}, nil
+}
