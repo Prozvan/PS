@@ -29,7 +29,8 @@ type Gateway struct {
 
 func NewGateway(storageGrpc klepec.StorageClient) *Gateway {
 	return &Gateway{
-		storageGrpc: storageGrpc,
+		storageGrpc:      storageGrpc,
+		last_time_called: time.Now(),
 	}
 }
 
@@ -83,7 +84,7 @@ func (g *Gateway) Register(ctx context.Context,
 	// Kater tip strežnika je (inferenčni ali shramba)
 	tip := req.Node.Type
 
-	// Zaščita pred hkratnim izvajanjem (GetServingNode in Register)
+	// Zaščita pred hkratnim izvajanjem (GetServingNode in Register in Hearhtbeat)
 	g.mu.Lock()
 
 	// Shramba
@@ -91,7 +92,7 @@ func (g *Gateway) Register(ctx context.Context,
 		g.storageInfo = req.Node
 	} else if tip == 1 {
 
-		// Inferenčni strežnik
+		// Inferenčni strežnik (dodamo oz append)
 		g.inferenceInfo = append(g.inferenceInfo, req.Node)
 	} else {
 
@@ -118,8 +119,26 @@ func (g *Gateway) Register(ctx context.Context,
 func (g *Gateway) Heartbeat(ctx context.Context,
 	req *klepec.HeartbeatRequest) (*klepec.ClusterState, error) {
 
+	g.mu.Lock()
+
 	// Iz katerega vozlišča je bila funkcija Heartbeat klicana
-	node_id := req.GetNodeId()
+	// node_id := req.GetNodeId()
+
+	// Prehod je že odstranil vozlišče
+	if len(g.inferenceInfo) == 0 {
+		return nil, status.Error(codes.NotFound, "Na voljo ni nobenega vozlišča")
+	}
+
+	// Ali je minilo več kot 5 sekund od zadnjega heartbeat-a (samo za 1 strežnik)
+	if time.Since(g.last_time_called) > 5*time.Second {
+
+		// Odstranimo inferenčni strežnik stran (se ni javil)
+		// Prazen slice
+		g.inferenceInfo = []*klepec.NodeInfo{}
+	}
+
+	// Posodobitev časa, ko je bil heathbeat nazadnje poklican
+	g.last_time_called = time.Now()
 
 	// V izhodno strukturo
 	cluster := &klepec.ClusterState{

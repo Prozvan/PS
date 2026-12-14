@@ -1,4 +1,9 @@
-Strežnik naj ima na voljo omejene kapacitete za strežbo pogovorov. Če na strežniku ni več prostih kapacitet, strežnik nove zahteve zavrne.
-Strežnik si zapomni, kateri kontekst je nazadnje obdelal pogovor posameznega uporabnika, in ga za ta pogovor uporabi ponovno. Kadar so vsi konteksti zasedeni z drugimi pogovori, prepiše najdlje neuporabljenega (strategija LRU). Zgodovina je omejena na velikost konteksta.
+RESOURCE_EXHAUSTED	codes.ResourceExhausted	vrsta zahtev na inferenčnem strežniku je polna: odjemalec poskusi pozneje
+- to rabim implementirat
 
--> Nekje v model.go
+DEADLINE_EXCEEDED	codes.DeadlineExceeded	vozlišče ni odgovorilo v roku
+- to tudi
+
+
+UNAVAILABLE	codes.Unavailable	storitev ali vozlišče ni dosegljivo ali se je povezava prekinila
+-

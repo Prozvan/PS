@@ -1,23 +1,17 @@
 package main
 
-import (
-	"log"
-	"net"
+// func StartGateway(server *Gateway, address string) error {
+// 	lis, err := net.Listen("tcp", address)
+// 	if err != nil {
+// 		return err
+// 	}
 
-	klepec "github.com/Rojsn/klepec/proto/klepec"
-	"google.golang.org/grpc"
-)
+// 	grpcServer := grpc.NewServer()
+// 	klepec.RegisterGatewayServer(grpcServer, server)
 
-func StartGateway(server *Gateway, address string) error {
-	lis, err := net.Listen("tcp", address)
-	if err != nil {
-		return err
-	}
+// 	log.Println("Gateway posluša na", lis.Addr())
 
-	grpcServer := grpc.NewServer()
-	klepec.RegisterGatewayServer(grpcServer, server)
+// 	return grpcServer.Serve(lis)
+// }
 
-	log.Println("Gateway posluša na", lis.Addr())
-
-	return grpcServer.Serve(lis)
-}
+// Če inferenčni strežnik, ki je odpovedal, ponovno zaženete, se pri prehodu prijavi kot nov strežnik z novim node_id.

@@ -3,6 +3,7 @@ package inference
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/Rojsn/klepec/proto/klepec"
 	"github.com/liminalpurple/llama-go"
@@ -33,17 +34,33 @@ type inferenceServer struct {
 
 	// gRPC povezava za storage server
 	storageGrpc klepec.StorageClient
+
+	// gRPC povezava za gateway
+	gatewayGrpc klepec.GatewayClient
+
+	// Id serverja
+	infer_id string
+	// Kontekst za prekinjanje heaertbeta-a
+	cancelHearthBeat context.CancelFunc
 }
 
 // Naredi nov inferenčni strežnik
-func NewinferenceServer(model *LlamaModel, storageGrpc klepec.StorageClient) *inferenceServer {
+func NewinferenceServer(model *LlamaModel, storageGrpc klepec.StorageClient, gatewayGrpc klepec.GatewayClient) *inferenceServer {
 	return &inferenceServer{
 		model:         model,
 		upor:          make(map[int64]klepec.ChatService_ConnectServer),
 		resetLookBack: make(map[int64]int64),
 		storageGrpc:   storageGrpc,
+		gatewayGrpc:   gatewayGrpc,
 	}
 }
+
+// Register inferenčni bo v server.go
+// func (server *inferenceServer) RegisterToGateWay(){
+
+// }
+
+// _________________________________________________
 
 // Vzpostavitev Povezave med inferenčnim strežnikom in odjemalcem
 // Je gRPC klic : tok strežnika (dobi kot vhod, da lahko vanj pošilja)
@@ -61,24 +78,17 @@ func (server *inferenceServer) Connect(
 	server.mu.Unlock()
 
 	// Pošljem prazno sporočilo nazaj po stream-u (Connected)
-	err := stream.Send(&klepec.ConversationEvent{
+	_ = stream.Send(&klepec.ConversationEvent{
 		Event: &klepec.ConversationEvent_Connected{
 			Connected: &emptypb.Empty{},
 		},
 	})
 
-	if err != nil {
-		server.mu.Lock()
-		// Odstranimo povezavo uporabnika (stream)
-		delete(server.upor, user_id)
-		server.mu.Unlock()
-		return err
-	}
-
 	// Dokler odjemalec ne prekine povezave
 	<-stream.Context().Done()
 
 	server.mu.Lock()
+
 	// Odstranimo povezavo uporabnika (stream)
 	delete(server.upor, user_id)
 	server.mu.Unlock()
@@ -154,7 +164,7 @@ func (server *inferenceServer) SendMessage(
 	text := req.GetText()
 	req_id := req.GetRequestId()
 
-	// Dobim trenutno različico resetiranj (kooliko jih je do zdaj blo)
+	// Dobim trenutno različico resetiranj (koliko jih je do zdaj blo)
 	server.muReset.Lock()
 	version1 := server.resetLookBack[user_id]
 	server.muReset.Unlock()
@@ -173,6 +183,11 @@ func (server *inferenceServer) SendMessage(
 	// Pošljem vprašanje modelu (generira odgovor)
 	odg, stTokensPrompt, stTokenAnswer, err := server.model.Chat(ctx, user_id, llama_history)
 	if err != nil {
+		return nil, err
+	}
+
+	// Če se prekliče kontekst med generiranjem in shranjevanjem
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -209,15 +224,12 @@ func (server *inferenceServer) SendMessage(
 
 		if ok {
 			// Pošljem prazno sporočilo nazaj po stream-u (turn appended)
-			err := stream.Send(&klepec.ConversationEvent{
+			_ = stream.Send(&klepec.ConversationEvent{
 				Event: &klepec.ConversationEvent_TurnAppended{
 					TurnAppended: savedTurn.GetTurn(),
 				},
 			})
 
-			if err != nil {
-				return nil, err
-			}
 		}
 
 		// Pošljemo nazaj odjemalcu
@@ -264,16 +276,61 @@ func (server *inferenceServer) ResetConversation(
 	// Je povezan trenutno
 	if ok {
 		// Pošljem prazno sporočilo nazaj po stream-u (Reset)
-		err := stream.Send(&klepec.ConversationEvent{
+		_ = stream.Send(&klepec.ConversationEvent{
 			Event: &klepec.ConversationEvent_Reset_{
 				Reset_: &emptypb.Empty{},
 			},
 		})
 
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	return &emptypb.Empty{}, nil
+}
+
+// ____________________________________________________________________
+
+// Klic funkcije heartbeat v gateway (5 sekund, mogoče malo manj -> zaradi potovanja do funkcije)
+// Dobi node gateway-a
+func (server *inferenceServer) StartHeartbeat(node *klepec.NodeInfo) error {
+
+	// Shranim Node id, k svojim strežnikom
+	server.infer_id = node.GetNodeId()
+
+	// Kontekst, ki ga lahko prekinem - shranim na server
+	ctx, cancel := context.WithCancel(context.Background())
+	server.cancelHearthBeat = cancel
+
+	// Konstantno pošiljanje hearthbeat-a
+	go func() {
+
+		// Na vsake 4 sekunde pošlje oz. prijavi dogodek
+		ticker := time.NewTicker(4 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			// Sprožen dogodek
+			case <-ticker.C:
+
+				// Pošljem heartBeat
+				_, err := server.gatewayGrpc.Heartbeat(
+					ctx,
+					&klepec.HeartbeatRequest{
+						NodeId: server.infer_id,
+					},
+				)
+
+				// Napaka hearthbeat končan (ni registriran server)
+				if err != nil {
+					return
+				}
+
+			// Se prekine kontekst
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	return nil
 }
