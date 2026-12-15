@@ -1,9 +1,5 @@
-RESOURCE_EXHAUSTED	codes.ResourceExhausted	vrsta zahtev na inferenčnem strežniku je polna: odjemalec poskusi pozneje
-- to rabim implementirat
-
-DEADLINE_EXCEEDED	codes.DeadlineExceeded	vozlišče ni odgovorilo v roku
-- to tudi
+FAILED_PRECONDITION	codes.FailedPrecondition	inferenčni strežnik ni odgovoren za uporabnika: odjemalec vpraša prehod
+- tega NI ker je za več inferenčnih strežnikov
 
 
-UNAVAILABLE	codes.Unavailable	storitev ali vozlišče ni dosegljivo ali se je povezava prekinila
--
+NOT_FOUND	codes.NotFound	uporabnik ne obstaja; pri Heartbeat: prehod je vozlišče že odstrani

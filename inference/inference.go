@@ -42,6 +42,10 @@ type inferenceServer struct {
 	infer_id string
 	// Kontekst za prekinjanje heaertbeta-a
 	cancelHearthBeat context.CancelFunc
+
+	// Omejeno število zahtev (torej makismalno št zahtev)
+	maxZahtev   int
+	countZahtev int
 }
 
 // Naredi nov inferenčni strežnik
@@ -52,13 +56,37 @@ func NewinferenceServer(model *LlamaModel, storageGrpc klepec.StorageClient, gat
 		resetLookBack: make(map[int64]int64),
 		storageGrpc:   storageGrpc,
 		gatewayGrpc:   gatewayGrpc,
+		maxZahtev:     3,
 	}
 }
 
 // Register inferenčni bo v server.go
-// func (server *inferenceServer) RegisterToGateWay(){
+// func (server *inferenceServer) RegisterToGateWay(){}
 
-// }
+// Dodajanje in odstranovanje zahtev tip = (1 za dodat, 2 za odstranit)
+// Vrne -1 -> če narobe, 1 -> sprejeto vse
+func (server *inferenceServer) zahteva(tip int) int {
+
+	server.mu.Lock()
+	defer server.mu.Unlock()
+
+	// Dodajanje zahteve
+	if tip == 1 {
+
+		// Ne moramo sprejeti še ene zahteve => zavržemo
+		if server.countZahtev >= server.maxZahtev {
+			return -1
+		}
+
+		server.countZahtev++
+		return 1
+	} else {
+
+		// za oddstranit
+		server.countZahtev--
+		return 1
+	}
+}
 
 // _________________________________________________
 
@@ -99,9 +127,14 @@ func (server *inferenceServer) Connect(
 // ________________________________________________________________________
 
 // Vrne vse turn-e za danega uporabnika (kontekst - za življensko dobo zahtevka)
-func (server *inferenceServer) GetHistory(
-	ctx context.Context,
+func (server *inferenceServer) GetHistory(ctx context.Context,
 	req *klepec.GetHistoryRequest) (*klepec.GetHistoryResponse, error) {
+
+	// ZAHTEVE
+	if server.zahteva(1) == -1 {
+		return nil, status.Error(codes.ResourceExhausted, "Število zahtev na inferenčnem strežniku je polno")
+	}
+	defer server.zahteva(2)
 
 	// Pridobim user_id (odjemalec, ki se hoče povezat)
 	user_id := req.GetUserId()
@@ -111,6 +144,7 @@ func (server *inferenceServer) GetHistory(
 		UserId: user_id,
 	})
 
+	// Za deadline_exceeded ->
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +192,12 @@ func convertTurns2LlamaChat(turns []*klepec.Turn, msg string) []llama.ChatMessag
 func (server *inferenceServer) SendMessage(
 	ctx context.Context,
 	req *klepec.SendMessageRequest) (*klepec.SendMessageResponse, error) {
+
+	// ZAHTEVE
+	if server.zahteva(1) == -1 {
+		return nil, status.Error(codes.ResourceExhausted, "Število zahtev na inferenčnem strežniku je polno")
+	}
+	defer server.zahteva(2)
 
 	// Pridobim specifikacije iz SendMessageRequest (odjemalec, ki se hoče povezat)
 	user_id := req.GetUserId()
@@ -240,6 +280,7 @@ func (server *inferenceServer) SendMessage(
 	}
 
 	server.muReset.Unlock()
+
 	// Če nista verziji enaki -> potem ne shranimo trenutni pogovor
 	// Vrnem custom error
 	return nil, status.Error(codes.Aborted, "conversation was reset")
@@ -251,6 +292,12 @@ func (server *inferenceServer) SendMessage(
 func (server *inferenceServer) ResetConversation(
 	ctx context.Context,
 	req *klepec.ResetConversationRequest) (*emptypb.Empty, error) {
+
+	// ZAHTEVE
+	if server.zahteva(1) == -1 {
+		return nil, status.Error(codes.ResourceExhausted, "Število zahtev na inferenčnem strežniku je polno")
+	}
+	defer server.zahteva(2)
 
 	// Pridobim user_id
 	user_id := req.GetUserId()

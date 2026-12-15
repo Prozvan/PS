@@ -43,6 +43,12 @@ func (g *Gateway) CreateUser(ctx context.Context,
 	// Posredujem naprej v storage
 	user, err := g.storageGrpc.CreateUser(ctx, req)
 	if err != nil {
+
+		// 	storitev ali vozlišče ni dosegljivo ali se je povezava prekinila
+		if status.Code(err) == codes.Unavailable {
+			return nil, status.Error(codes.Unavailable, "Storage server not registered (ni dosegljiv)")
+		}
+
 		return nil, err
 	}
 
@@ -61,6 +67,8 @@ func (g *Gateway) GetServingNode(ctx context.Context,
 
 	// Inferenčni strežnik ni registriran
 	if len(g.inferenceInfo) == 0 {
+
+		g.mu.Unlock()
 		return nil, status.Error(codes.Unavailable, "Inference server not registered")
 	}
 
@@ -83,6 +91,11 @@ func (g *Gateway) Register(ctx context.Context,
 
 	// Kater tip strežnika je (inferenčni ali shramba)
 	tip := req.Node.Type
+
+	// za deadline eceeded -> za vsak slučaj
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Zaščita pred hkratnim izvajanjem (GetServingNode in Register in Hearhtbeat)
 	g.mu.Lock()
