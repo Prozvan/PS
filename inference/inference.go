@@ -81,6 +81,7 @@ func (server *inferenceServer) zahteva(tip int) int {
 		server.countZahtev++
 		return 1
 	} else {
+		// Odstrajevanje zahteve
 
 		// za oddstranit
 		server.countZahtev--
@@ -116,6 +117,9 @@ func (server *inferenceServer) Connect(
 	<-stream.Context().Done()
 
 	server.mu.Lock()
+
+	// in ustavimo hearthbeat
+	server.StopHeartbeat()
 
 	// Odstranimo povezavo uporabnika (stream)
 	delete(server.upor, user_id)
@@ -360,12 +364,14 @@ func (server *inferenceServer) StartHeartbeat(node *klepec.NodeInfo) error {
 			case <-ticker.C:
 
 				// Pošljem heartBeat
+				heartCtx, heartCancel := context.WithCancel(context.Background())
 				_, err := server.gatewayGrpc.Heartbeat(
-					ctx,
+					heartCtx,
 					&klepec.HeartbeatRequest{
 						NodeId: server.infer_id,
 					},
 				)
+				heartCancel()
 
 				// Napaka hearthbeat končan (ni registriran server)
 				if err != nil {
@@ -380,4 +386,10 @@ func (server *inferenceServer) StartHeartbeat(node *klepec.NodeInfo) error {
 	}()
 
 	return nil
+}
+
+func (server *inferenceServer) StopHeartbeat() {
+	if server.cancelHearthBeat != nil {
+		server.cancelHearthBeat()
+	}
 }
